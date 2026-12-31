@@ -1,13 +1,17 @@
 -- GiftFarm.lua — Can You Pass A Driving Test? (Christmas 2026)
 -- Collectibles: Workspace.GoldenPresent (+10 EventCount) and Workspace.Present (+1).
 -- Scans the whole map (no distance limit), including gifts nested in folders.
--- Shows a small "Gift Farmer" panel. Press Insert to open the executor overlay
--- and click the ON/OFF buttons. Rerun this script to replace the old copy.
--- Copy this file to RoRvzzzWare/autoexec/91652462379782/GiftFarm.lua so it
--- auto-starts after the rejoin.
+-- Shows a "Gift Farmer" panel: ImGui on desktop executors (Sober) and a
+-- touch-friendly ScreenGui panel on Delta / phones. Rerun this script to
+-- replace the old copy. On Sober, copy this file to
+-- RoRvzzzWare/autoexec/91652462379782/GiftFarm.lua so it auto-starts after
+-- the rejoin. On Delta, queue_on_teleport restarts the loadstring after rejoin.
 
 -- Only operate in Can You Pass A Driving Test? (place 91652462379782).
 local GAME_PLACE_ID = 91652462379782
+-- Used by queue_on_teleport on mobile executors (Delta) where there is no
+-- per-place autoexec folder to restart the script after a rejoin.
+local SCRIPT_URL = "https://raw.githubusercontent.com/v4vytsc-bit/rs/main/Can%20You%20Pass%20A%20Driving%20Test%3F%20(91652462379782)/GiftFarm.lua"
 if game.PlaceId ~= GAME_PLACE_ID then
 	print(("[GiftFarm] Not starting: current place is %s, expected %d."):format(
 		tostring(game.PlaceId), GAME_PLACE_ID))
@@ -16,6 +20,9 @@ end
 
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
 
 local LP = Players.LocalPlayer
 -- Autoexec can run as soon as the game initializes, before LocalPlayer is ready.
@@ -33,6 +40,21 @@ do
 end
 
 local env = getgenv and getgenv() or _G
+
+-- Use the executor's ImGui panel on desktop (RoRvzzzWare-Sober). On phones /
+-- Delta there is no ImGui, so a touch-friendly Roblox ScreenGui panel is used.
+local hasImGuiApi = false
+if ImGui ~= nil then
+	local okImGui = pcall(function()
+		return type(ImGui.OnRender) == "function"
+			and type(ImGui.Begin) == "function"
+			and type(ImGui.Button) == "function"
+			and type(ImGui.PushStyleColor) == "function"
+	end)
+	hasImGuiApi = okImGui and true
+end
+local isTouchDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local useImGui = hasImGuiApi and not isTouchDevice
 
 local cfg = env.GiftFarmConfig
 if type(cfg) ~= "table" then
@@ -221,6 +243,7 @@ end)
 
 local lpRemovedConn, playerRemovingConn, destroyingConn
 local cleanupWindow
+local cleanupMobile
 
 local function stillInGame()
 	if stopped then
@@ -241,10 +264,11 @@ local function shutdown(reason)
 		return
 	end
 	stopped = true
-	if env.GiftFarmToken == token then
+	local isCurrent = env.GiftFarmToken == token
+	if isCurrent then
 		env.GiftFarmToken = token + 1
+		stats.target = "Stopped (" .. tostring(reason or "left game") .. ")"
 	end
-	stats.target = "Stopped (" .. tostring(reason or "left game") .. ")"
 	for _, conn in ipairs({
 		addedConn,
 		removingConn,
@@ -258,18 +282,24 @@ local function shutdown(reason)
 			end)
 		end
 	end
-	-- Remove the queued panel and unregister the render callback so STOP (or
-	-- leaving the game) does not leave a frozen window behind.
-	pcall(function()
-		if cleanupWindow then
-			cleanupWindow:destroy()
-		end
-	end)
-	pcall(function()
-		if ImGui and ImGui.OnRender then
-			ImGui.OnRender(nil)
-		end
-	end)
+	-- Remove the panel on STOP / leave so nothing frozen stays on screen.
+	if cleanupMobile then
+		pcall(function()
+			cleanupMobile()
+		end)
+	end
+	if useImGui then
+		pcall(function()
+			if cleanupWindow then
+				cleanupWindow:destroy()
+			end
+		end)
+		pcall(function()
+			if ImGui and ImGui.OnRender then
+				ImGui.OnRender(nil)
+			end
+		end)
+	end
 end
 
 lpRemovedConn = LP.AncestryChanged:Connect(function(_, parent)
@@ -404,6 +434,25 @@ local function getOrigin(hrp, humanoid)
 	return hrp.Position
 end
 
+-- Resolve firetouchinterest once; Delta supports it, and this also falls back
+-- to the executor environment if the global is only exposed there.
+local fireTouch = nil
+if type(firetouchinterest) == "function" then
+	fireTouch = firetouchinterest
+else
+	pcall(function()
+		local renv = getrenv and getrenv()
+		if renv and type(renv.firetouchinterest) == "function" then
+			fireTouch = renv.firetouchinterest
+		elseif syn and type(syn.firetouchinterest) == "function" then
+			fireTouch = syn.firetouchinterest
+		end
+	end)
+end
+if not fireTouch then
+	print("[GiftFarm] firetouchinterest unavailable; relying on physical touch after teleport.")
+end
+
 -- Touch the gift with the character and (if seated) every car part.
 local function fireGiftTouches(gift, char, vehicle)
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -439,11 +488,14 @@ local function fireGiftTouches(gift, char, vehicle)
 	end
 
 	local function fireAll(toggle)
+		if not fireTouch then
+			return
+		end
 		for _, target in ipairs(giftParts) do
-			pcall(firetouchinterest, hrp, target, toggle)
+			pcall(fireTouch, hrp, target, toggle)
 		end
 		for _, source in ipairs(extraSources) do
-			pcall(firetouchinterest, source, primaryGift, toggle)
+			pcall(fireTouch, source, primaryGift, toggle)
 		end
 	end
 
@@ -703,6 +755,34 @@ if TeleportService then
 	end)
 end
 
+-- On Delta (mobile/PC) there is no per-place autoexec, so queue this script to
+-- run again right after the teleport. Desktop Sober restarts via autoexec.
+local function queuePostTeleportRestart()
+	if useImGui then
+		return true
+	end
+	local queueFn = nil
+	pcall(function()
+		if type(queue_on_teleport) == "function" then
+			queueFn = queue_on_teleport
+		elseif type(queueonteleport) == "function" then
+			queueFn = queueonteleport
+		elseif syn and type(syn.queue_on_teleport) == "function" then
+			queueFn = syn.queue_on_teleport
+		end
+	end)
+	if not queueFn then
+		print("[GiftFarm] queue_on_teleport unavailable; run the loadstring again after rejoin.")
+		return false
+	end
+	local code = ('loadstring(game:HttpGet("%s"))()'):format(SCRIPT_URL)
+	local ok = pcall(queueFn, code)
+	if not ok then
+		print("[GiftFarm] Failed to queue script for rejoin; run the loadstring again after teleport.")
+	end
+	return ok
+end
+
 local function rejoinServer(reason)
 	if rejoinPending then
 		return false
@@ -732,6 +812,7 @@ local function rejoinServer(reason)
 		end
 		local ok, err
 		if service then
+			queuePostTeleportRestart()
 			ok, err = pcall(function()
 				service:Teleport(game.PlaceId, LP)
 			end)
@@ -898,8 +979,8 @@ task.spawn(function()
 
 		task.wait(cfg.scanInterval)
 	end
-	if not stopped and env.GiftFarmToken == token then
-		stats.target = "Stopped"
+	if not stopped then
+		shutdown(env.GiftFarmToken == token and "ended" or "replaced")
 	end
 end)
 
@@ -934,7 +1015,419 @@ local function drawToggle(label, state, kind, callback)
 	ImGui.PopStyleColor(3)
 end
 
-if ImGui and ImGui.OnRender and ImGui.Begin and ImGui.Button and ImGui.PushStyleColor then
+-- Touch-friendly Roblox ScreenGui panel used on Delta / phones (no ImGui).
+local function createMobileUi()
+	-- Remove a leftover panel from a previous run of this script.
+	local oldGui = env.GiftFarmMobileGui
+	if typeof(oldGui) == "Instance" then
+		pcall(function()
+			oldGui:Destroy()
+		end)
+	end
+	env.GiftFarmMobileGui = nil
+
+	local guiParent = nil
+	local okHui, hui = pcall(function()
+		if type(gethui) == "function" then
+			return gethui()
+		end
+		return nil
+	end)
+	if okHui and hui ~= nil then
+		guiParent = hui
+	end
+	if typeof(guiParent) ~= "Instance" then
+		local okPg, pg = pcall(function()
+			return LP:WaitForChild("PlayerGui", 5)
+		end)
+		if okPg and pg ~= nil then
+			guiParent = pg
+		end
+	end
+	if typeof(guiParent) ~= "Instance" then
+		print("[GiftFarm] No UI parent available; running without a panel.")
+		return
+	end
+
+	local gui
+	local renderConn
+	cleanupMobile = function()
+		if renderConn then
+			local conn = renderConn
+			renderConn = nil
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+		if gui then
+			if env.GiftFarmMobileGui == gui then
+				env.GiftFarmMobileGui = nil
+			end
+			local target = gui
+			gui = nil
+			pcall(function()
+				target:Destroy()
+			end)
+		end
+		cleanupMobile = nil
+	end
+
+	gui = Instance.new("ScreenGui")
+	gui.Name = "GiftFarmerUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = false
+	gui.DisplayOrder = 999999
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Enabled = true
+
+	pcall(function()
+		if protect_gui then
+			protect_gui(gui)
+		elseif syn and syn.protect_gui then
+			syn.protect_gui(gui)
+		end
+	end)
+
+	local parented = pcall(function()
+		gui.Parent = guiParent
+	end)
+	if not parented or gui.Parent == nil then
+		local okPg, pg = pcall(function()
+			return LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui", 5)
+		end)
+		if okPg and pg ~= nil then
+			parented = pcall(function()
+				gui.Parent = pg
+			end)
+		else
+			parented = false
+		end
+	end
+	if not parented or gui.Parent == nil then
+		print("[GiftFarm] Could not attach the on-screen panel; running without it.")
+		cleanupMobile()
+		return
+	end
+	env.GiftFarmMobileGui = gui
+
+	local BASE_W, BASE_H, HEADER_H = 300, 328, 34
+	local PANEL_BG = Color3.fromRGB(19, 24, 33)
+	local HEADER_BG = Color3.fromRGB(31, 39, 53)
+	local TEXT_COLOR = Color3.fromRGB(198, 208, 224)
+	local ACCENT = Color3.fromRGB(255, 213, 92)
+	local BUTTON_TEXT = Color3.fromRGB(245, 248, 255)
+	local BUTTON_OFF = Color3.fromRGB(45, 54, 71)
+	local GOLDEN_ON = Color3.fromRGB(126, 92, 22)
+	local RED_ON = Color3.fromRGB(128, 34, 45)
+	local STOP_COLOR = Color3.fromRGB(132, 33, 43)
+
+	local panel = Instance.new("Frame")
+	panel.Name = "GiftFarmerPanel"
+	panel.AnchorPoint = Vector2.new(0, 0)
+	panel.Position = UDim2.fromOffset(12, 8)
+	panel.Size = UDim2.fromOffset(BASE_W, BASE_H)
+	panel.BackgroundColor3 = PANEL_BG
+	panel.BackgroundTransparency = 0.04
+	panel.BorderSizePixel = 0
+	panel.ClipsDescendants = true
+	panel.Active = true
+	panel.Parent = gui
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 10)
+	panelCorner.Parent = panel
+
+	local panelStroke = Instance.new("UIStroke")
+	panelStroke.Color = Color3.fromRGB(72, 86, 108)
+	panelStroke.Thickness = 1
+	panelStroke.Parent = panel
+
+	local scale = Instance.new("UIScale")
+	scale.Scale = 1
+	scale.Parent = panel
+
+	local header = Instance.new("Frame")
+	header.Name = "Header"
+	header.Size = UDim2.new(1, 0, 0, HEADER_H)
+	header.BackgroundColor3 = HEADER_BG
+	header.BackgroundTransparency = 0.05
+	header.BorderSizePixel = 0
+	header.Active = true
+	header.Parent = panel
+
+	local title = Instance.new("TextLabel")
+	title.Name = "Title"
+	title.BackgroundTransparency = 1
+	title.Position = UDim2.fromOffset(12, 0)
+	title.Size = UDim2.new(1, -60, 1, 0)
+	title.Font = Enum.Font.GothamBold
+	title.Text = "GIFT FARMER"
+	title.TextColor3 = ACCENT
+	title.TextSize = 17
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = header
+
+	local collapseBtn = Instance.new("TextButton")
+	collapseBtn.Name = "Collapse"
+	collapseBtn.AnchorPoint = Vector2.new(1, 0)
+	collapseBtn.Position = UDim2.new(1, -6, 0, 4)
+	collapseBtn.Size = UDim2.fromOffset(36, 26)
+	collapseBtn.BackgroundColor3 = Color3.fromRGB(48, 59, 79)
+	collapseBtn.BorderSizePixel = 0
+	collapseBtn.Text = "-"
+	collapseBtn.TextColor3 = BUTTON_TEXT
+	collapseBtn.TextSize = 18
+	collapseBtn.Font = Enum.Font.GothamBold
+	collapseBtn.Parent = header
+
+	local collapseCorner = Instance.new("UICorner")
+	collapseCorner.CornerRadius = UDim.new(0, 6)
+	collapseCorner.Parent = collapseBtn
+
+	local body = Instance.new("Frame")
+	body.Name = "Body"
+	body.Position = UDim2.fromOffset(0, HEADER_H)
+	body.Size = UDim2.new(1, 0, 1, -HEADER_H)
+	body.BackgroundTransparency = 1
+	body.Parent = panel
+
+	local function makeButton(name, y, height, text, bg)
+		local btn = Instance.new("TextButton")
+		btn.Name = name
+		btn.Position = UDim2.fromOffset(10, y)
+		btn.Size = UDim2.new(1, -20, 0, height)
+		btn.BackgroundColor3 = bg
+		btn.BorderSizePixel = 0
+		btn.AutoButtonColor = true
+		btn.Active = true
+		btn.Text = text
+		btn.TextColor3 = BUTTON_TEXT
+		btn.TextSize = 16
+		btn.Font = Enum.Font.GothamBold
+		btn.Parent = body
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 8)
+		c.Parent = btn
+		return btn
+	end
+
+	local function makeLabel(name, y, height, text, color, wrapped)
+		local lab = Instance.new("TextLabel")
+		lab.Name = name
+		lab.Position = UDim2.fromOffset(12, y)
+		lab.Size = UDim2.new(1, -24, 0, height)
+		lab.BackgroundTransparency = 1
+		lab.Text = text
+		lab.TextColor3 = color
+		lab.TextSize = 13
+		lab.Font = Enum.Font.Gotham
+		lab.TextXAlignment = Enum.TextXAlignment.Left
+		lab.TextYAlignment = Enum.TextYAlignment.Top
+		lab.TextWrapped = wrapped == true
+		lab.Parent = body
+		return lab
+	end
+
+	local subtitle = makeLabel("Subtitle", 2, 16, "Can You Pass A Driving Test?", Color3.fromRGB(160, 172, 192), false)
+	subtitle.TextSize = 13
+
+	local goldenBtn = makeButton("GoldenToggle", 20, 40, "Golden Gift: ON  (+10)", GOLDEN_ON)
+	local redBtn = makeButton("RedToggle", 62, 40, "Red Gift: ON  (+1)", RED_ON)
+	local stopBtn = makeButton("Stop", 104, 36, "STOP SCRIPT", STOP_COLOR)
+
+	local scanLabel = makeLabel("Scan", 145, 16, "", TEXT_COLOR, false)
+	local patrolSearchLabel = makeLabel("PatrolSearch", 161, 16, "", TEXT_COLOR, false)
+	local patrolLabel = makeLabel("Patrols", 177, 16, "", TEXT_COLOR, false)
+	local detectedLabel = makeLabel("Detected", 193, 16, "", TEXT_COLOR, false)
+	local collectedLabel = makeLabel("Collected", 209, 16, "", TEXT_COLOR, false)
+	local eventLabel = makeLabel("EventCount", 225, 16, "", TEXT_COLOR, false)
+	local targetLabel = makeLabel("Target", 241, 38, "", TEXT_COLOR, true)
+
+	local function refreshScale()
+		local vw, vh = 800, 600
+		local cam = Workspace.CurrentCamera
+		if cam then
+			local vs = cam.ViewportSize
+			vw, vh = vs.X, vs.Y
+		end
+		local insetTop = 0
+		pcall(function()
+			local inset = GuiService:GetGuiInset()
+			insetTop = inset.Y or 0
+		end)
+		local availH = math.max(120, vh - insetTop)
+		local s = math.min((vw - 16) / BASE_W, (availH - 12) / BASE_H)
+		s = math.clamp(s, 0.6, 1.0)
+		scale.Scale = s
+	end
+
+	local function clampPanel()
+		local cam = Workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		local vs = cam.ViewportSize
+		local abs = panel.AbsolutePosition
+		local sz = panel.AbsoluteSize
+		local insetTop = 0
+		pcall(function()
+			local inset = GuiService:GetGuiInset()
+			insetTop = inset.Y or 0
+		end)
+		local offX, offY = 0, 0
+		if abs.X < 0 then
+			offX = -abs.X
+		elseif abs.X + sz.X > vs.X then
+			offX = vs.X - (abs.X + sz.X)
+		end
+		if abs.Y < insetTop then
+			offY = insetTop - abs.Y
+		elseif abs.Y + sz.Y > vs.Y then
+			offY = vs.Y - (abs.Y + sz.Y)
+		end
+		if offX ~= 0 or offY ~= 0 then
+			local pos = panel.Position
+			panel.Position = UDim2.new(
+				pos.X.Scale, pos.X.Offset + offX,
+				pos.Y.Scale, pos.Y.Offset + offY
+			)
+		end
+	end
+
+	local function refreshLabels()
+		goldenBtn.Text = ("Golden Gift: %s  (+10)"):format(cfg.golden and "ON" or "OFF")
+		goldenBtn.BackgroundColor3 = cfg.golden and GOLDEN_ON or BUTTON_OFF
+		redBtn.Text = ("Red Gift: %s  (+1)"):format(cfg.red and "ON" or "OFF")
+		redBtn.BackgroundColor3 = cfg.red and RED_ON or BUTTON_OFF
+
+		local scanText = (cfg.scanRadius or math.huge) == math.huge
+			and "whole map (no distance limit)"
+			or ("%d studs"):format(cfg.scanRadius)
+		scanLabel.Text = "Scan area: " .. scanText
+		local patrolText = "OFF"
+		if cfg.patrol then
+			patrolText = ("ON (%.1fs-%.1fs per spot)"):format(
+				cfg.patrolWait, cfg.patrolWait + (cfg.patrolJitter or 0))
+		end
+		patrolSearchLabel.Text = "Patrol search: " .. patrolText
+		patrolLabel.Text = ("Patrols: %d/%d (auto-rejoin)"):format(
+			stats.patrols or 0, cfg.patrolRejoinAfter or 20)
+		detectedLabel.Text = ("Detected: %d golden, %d red"):format(
+			stats.foundGolden or 0, stats.foundRed or 0)
+		collectedLabel.Text = ("Collected: %d red, %d golden"):format(
+			stats.red or 0, stats.golden or 0)
+
+		local eventCount = tonumber(stats.eventCount) or 0
+		local baseEventCount = startEventCount or eventCount
+		eventLabel.Text = ("EventCount: %d  (%+d this run)"):format(eventCount, eventCount - baseEventCount)
+		targetLabel.Text = "Target: " .. tostring(stats.target or "...")
+	end
+
+	local collapsed = false
+	collapseBtn.Activated:Connect(function()
+		if stopped or env.GiftFarmToken ~= token then
+			return
+		end
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		panel.Size = UDim2.fromOffset(BASE_W, collapsed and HEADER_H or BASE_H)
+		collapseBtn.Text = collapsed and "+" or "-"
+		if not collapsed then
+			refreshScale()
+			clampPanel()
+		end
+	end)
+
+	local dragging = false
+	local dragStart = nil
+	local startOffset = nil
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startOffset = panel.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					dragStart = nil
+					startOffset = nil
+				end
+			end)
+		end
+	end)
+	header.InputChanged:Connect(function(input)
+		if not dragging or not dragStart or not startOffset then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - dragStart
+			panel.Position = UDim2.new(
+				startOffset.X.Scale, startOffset.X.Offset + delta.X,
+				startOffset.Y.Scale, startOffset.Y.Offset + delta.Y
+			)
+			clampPanel()
+		end
+	end)
+
+	goldenBtn.Activated:Connect(function()
+		if stopped or env.GiftFarmToken ~= token then
+			return
+		end
+		toggleGolden()
+		refreshLabels()
+	end)
+	redBtn.Activated:Connect(function()
+		if stopped or env.GiftFarmToken ~= token then
+			return
+		end
+		toggleRed()
+		refreshLabels()
+	end)
+	stopBtn.Activated:Connect(function()
+		if stopped then
+			return
+		end
+		stopScript()
+	end)
+
+	refreshScale()
+	refreshLabels()
+	clampPanel()
+
+	local acc = 0
+	local lastVw, lastVh = -1, -1
+	renderConn = RunService.Heartbeat:Connect(function(dt)
+		if stopped or env.GiftFarmToken ~= token or gui == nil or gui.Parent == nil then
+			if cleanupMobile then
+				cleanupMobile()
+			end
+			return
+		end
+		acc += dt
+		if acc < 0.15 then
+			return
+		end
+		acc = 0
+		refreshScale()
+		local cam = Workspace.CurrentCamera
+		local vw, vh = 0, 0
+		if cam then
+			local vs = cam.ViewportSize
+			vw, vh = vs.X, vs.Y
+		end
+		if vw ~= lastVw or vh ~= lastVh then
+			lastVw, lastVh = vw, vh
+			clampPanel()
+		end
+		refreshLabels()
+	end)
+
+	print("[GiftFarm] On-screen touch panel created (Delta/mobile UI).")
+end
+
+if useImGui then
 	-- Older runs queued SetNextWindowSize/Pos before Begin, which this executor
 	-- files under a phantom window named "ImGui". Clear any leftover entries so
 	-- that extra empty window disappears.
@@ -1006,7 +1499,10 @@ if ImGui and ImGui.OnRender and ImGui.Begin and ImGui.Button and ImGui.PushStyle
 		ImGui.End()
 	end)
 else
-	print("[GiftFarm] ImGui missing; teleport loop is running without a panel.")
+	if not hasImGuiApi then
+		print("[GiftFarm] ImGui unavailable; using on-screen touch panel instead.")
+	end
+	createMobileUi()
 end
 
 print(("[GiftFarm] Started | whole-map scan | Patrol=%s | Golden=%s Red=%s | EventCount=%d"):format(
