@@ -63,12 +63,13 @@ if type(cfg) ~= "table" then
 end
 if cfg.golden == nil then cfg.golden = true end
 if cfg.red == nil then cfg.red = true end
-if cfg.scanInterval == nil then cfg.scanInterval = 0.1 end
--- Extra time around teleports so pickups are not skipped before the game registers them.
-if cfg.attemptWait == nil then cfg.attemptWait = 1.0 end
-if cfg.teleportSettle == nil then cfg.teleportSettle = 0.12 end
-if cfg.touchHold == nil then cfg.touchHold = 0.15 end
-if cfg.collectPause == nil then cfg.collectPause = 0.25 end
+if cfg.scanInterval == nil then cfg.scanInterval = 0.05 end
+-- Fast teleport-to-gift timing: touch immediately after the direct pivot, give
+-- failed attempts quick retries, and only wait longer when a gift survives.
+if cfg.attemptWait == nil then cfg.attemptWait = 0.35 end
+if cfg.teleportSettle == nil then cfg.teleportSettle = 0.06 end
+if cfg.touchHold == nil then cfg.touchHold = 0.08 end
+if cfg.collectPause == nil then cfg.collectPause = 0.08 end
 if cfg.goldenAttempts == nil then cfg.goldenAttempts = 6 end
 if cfg.redAttempts == nil then cfg.redAttempts = 5 end
 -- math.huge = whole map. Lower it (in studs) if you ever want a smaller search area.
@@ -105,14 +106,15 @@ if cfg.onFootAfterAttempts == nil then cfg.onFootAfterAttempts = 3 end
 
 -- Bump this when changing defaults so configs saved by an older version of
 -- the script pick up the new patrol and gift-timing values.
-local CONFIG_VERSION = 5
+local CONFIG_VERSION = 6
 if cfg.version ~= CONFIG_VERSION then
+	cfg.scanInterval = 0.05
 	cfg.patrolWait = 2.0
 	cfg.patrolJitter = 0.8
-	cfg.attemptWait = 1.0
-	cfg.teleportSettle = 0.2
-	cfg.touchHold = 0.2
-	cfg.collectPause = 0.25
+	cfg.attemptWait = 0.35
+	cfg.teleportSettle = 0.06
+	cfg.touchHold = 0.08
+	cfg.collectPause = 0.08
 	cfg.goldenAttempts = 6
 	cfg.redAttempts = 5
 	cfg.patrolRejoinAfter = 8
@@ -695,10 +697,13 @@ local function fireGiftTouches(gift, char, vehicle)
 			break
 		end
 		fireAll(0)
-		task.wait(cfg.touchHold or 0.2)
+		task.wait(cfg.touchHold or 0.08)
 		fireAll(1)
-		if pass < passes and gift:IsDescendantOf(Workspace) then
-			task.wait(0.06)
+		if not gift:IsDescendantOf(Workspace) then
+			break
+		end
+		if pass < passes then
+			task.wait(0.05)
 		end
 	end
 end
@@ -782,7 +787,7 @@ local function teleportToGift(gift, attempt, onFootFallback)
 	end
 
 	-- Let the new position settle before firing touches.
-	task.wait(cfg.teleportSettle or 0.2)
+	task.wait(cfg.teleportSettle or 0.06)
 	if not gift:IsDescendantOf(Workspace) then
 		return true
 	end
@@ -1214,7 +1219,7 @@ task.spawn(function()
 						else
 							recordVanishedGift(kind, lastPos)
 							-- Small pause so the game registers the pickup before the next teleport.
-							task.wait(cfg.collectPause or 0.25)
+							task.wait(cfg.collectPause or 0.08)
 						end
 					end
 				end
@@ -1302,7 +1307,7 @@ task.spawn(function()
 			attempts += 1
 			local onFootFallback = attempts >= (cfg.onFootAfterAttempts or 3)
 			teleportToGift(currentGift, attempts, onFootFallback)
-			nextAttemptAt = os.clock() + (cfg.attemptWait or 1.0)
+			nextAttemptAt = os.clock() + (cfg.attemptWait or 0.35)
 		end
 
 		task.wait(cfg.scanInterval)
