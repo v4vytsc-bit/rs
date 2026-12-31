@@ -80,39 +80,52 @@ if cfg.patrolSpacing == nil then cfg.patrolSpacing = 320 end
 if cfg.patrolRings == nil then cfg.patrolRings = 3 end
 if cfg.patrolWait == nil then cfg.patrolWait = 2.0 end
 if cfg.patrolJitter == nil then cfg.patrolJitter = 0.8 end
--- Leave and rejoin the same private server if this many patrol moves happen
+-- Leave and rejoin the same private server after this many patrol moves
 -- with no gift.
-if cfg.patrolRejoinAfter == nil then cfg.patrolRejoinAfter = 20 end
+if cfg.patrolRejoinAfter == nil then cfg.patrolRejoinAfter = 8 end
 if cfg.rejoinCooldown == nil then cfg.rejoinCooldown = 15 end
 -- Wait a few seconds after joining/autoexec before starting to farm.
 if cfg.autoStartDelay == nil then cfg.autoStartDelay = 3.0 end
--- Stop the farm after this many verified gifts overall (red + golden)
--- across rejoins. Stored in GiftFarm_overall.txt when file APIs exist.
-if cfg.maxOverallGifts == nil then cfg.maxOverallGifts = 3123 end
+-- Stop the farm after this many EventCount points overall (red +1, golden +10)
+-- across rejoins. Stored in GiftFarm_eventcount.txt when file APIs exist.
+-- maxOverallGifts is the old name from before the limit was changed from gift
+-- count to EventCount points; honor it once as a migration fallback.
+if cfg.maxOverallEventCount == nil then
+	cfg.maxOverallEventCount = tonumber(cfg.maxOverallGifts) or 3123
+end
+if cfg.maxOverallGifts ~= nil then
+	cfg.maxOverallGifts = nil
+end
 -- How long to wait for the game's EventCount attribute to increase after a
 -- gift disappears before treating it as a despawn/stream-out instead of a pickup.
-if cfg.collectConfirmTimeout == nil then cfg.collectConfirmTimeout = 1.5 end
+-- The game can batch attribute updates, so allow a few seconds.
+if cfg.collectConfirmTimeout == nil then cfg.collectConfirmTimeout = 5.0 end
+if cfg.touchPasses == nil then cfg.touchPasses = 2 end
+if cfg.onFootAfterAttempts == nil then cfg.onFootAfterAttempts = 3 end
 
 -- Bump this when changing defaults so configs saved by an older version of
 -- the script pick up the new patrol and gift-timing values.
-local CONFIG_VERSION = 4
+local CONFIG_VERSION = 5
 if cfg.version ~= CONFIG_VERSION then
 	cfg.patrolWait = 2.0
 	cfg.patrolJitter = 0.8
 	cfg.attemptWait = 1.0
-	cfg.teleportSettle = 0.12
-	cfg.touchHold = 0.15
+	cfg.teleportSettle = 0.2
+	cfg.touchHold = 0.2
 	cfg.collectPause = 0.25
 	cfg.goldenAttempts = 6
 	cfg.redAttempts = 5
-	cfg.patrolRejoinAfter = 20
+	cfg.patrolRejoinAfter = 8
 	cfg.rejoinCooldown = 15
+	cfg.collectConfirmTimeout = 5.0
+	cfg.touchPasses = 2
+	cfg.onFootAfterAttempts = 3
 	cfg.version = CONFIG_VERSION
 end
 
-local maxOverallGifts = tonumber(cfg.maxOverallGifts) or 3123
-if maxOverallGifts < 0 then
-	maxOverallGifts = 0
+local maxOverallEventCount = tonumber(cfg.maxOverallEventCount) or 3123
+if maxOverallEventCount < 0 then
+	maxOverallEventCount = 0
 end
 
 local startDelay = tonumber(cfg.autoStartDelay) or 0
@@ -137,9 +150,10 @@ stats.foundGolden = 0
 stats.patrols = 0
 stats.target = "Scanning..."
 
--- Overall verified gift count, persisted across same-server rejoins.
+-- Overall EventCount points collected, persisted across same-server rejoins.
 -- Some executors lack file APIs; fall back to the shared environment table.
-local OVERALL_FILE = "GiftFarm_overall.txt"
+-- A separate file/env name avoids mixing this with the old gift-count value.
+local OVERALL_FILE = "GiftFarm_eventcount.txt"
 local function readOverallFile()
 	local value = nil
 	pcall(function()
@@ -166,12 +180,19 @@ local function writeOverallFile(value)
 	end)
 end
 
-local envOverall = tonumber(stats.overall)
+local envOverall = tonumber(env.GiftFarmOverallEventCount)
 local fileOverall = readOverallFile()
 stats.overall = math.max(
 	envOverall and math.max(0, math.floor(envOverall)) or 0,
 	fileOverall or 0
 )
+
+local function updateOverall(add)
+	stats.overall = math.max(0, math.floor((stats.overall or 0) + (add or 0)))
+	env.GiftFarmOverallEventCount = stats.overall
+	writeOverallFile(stats.overall)
+end
+env.GiftFarmOverallEventCount = stats.overall
 
 -- Invalidates any earlier copy of this script.
 local token = (env.GiftFarmToken or 0) + 1
@@ -188,6 +209,113 @@ local startEventCount = getEventCount()
 local startEventCountKnown = startEventCount ~= nil
 local lastEventCount = startEventCount
 stats.eventCount = startEventCount or 0
+
+-- EventCount is the source of truth for progress toward the overall target.
+-- Server attribute updates can arrive slightly after a gift disappears (or,
+-- rarely, just before the client sees it removed), so hold small "pending"
+-- pickup records until the matching EventCount delta arrives. Unmatched
+-- records expire after collectConfirmTimeout and count as missed/despawned.
+local pendingPickups = {}
+local unassignedEventGain = 0
+local unassignedGainAt = 0
+
+local function markPickupCredited(entry)
+	if entry.kind == "golden" then
+		stats.golden += 1
+	else
+		stats.red += 1
+	end
+	print(("[GiftFarm] %s collected (+%d EventCount) | overall %d/%d"):format(
+		tostring(entry.kind), entry.worth, stats.overall or 0, maxOverallEventCount))
+end
+
+local function matchPendingPickups()
+	if #pendingPickups == 0 or unassignedEventGain <= 0 then
+		return
+	end
+	local matchedFlags = {}
+	local matched = {}
+	-- Attribute +10 gains to golden gifts first so a golden pickup is not
+	-- mistaken for ten red pickups when both are waiting for confirmation.
+	for pass = 1, 2 do
+		for i, entry in ipairs(pendingPickups) do
+			if not matchedFlags[i] then
+				local wantGolden = (pass == 1)
+				local isGolden = (entry.kind == "golden")
+				if wantGolden == isGolden and unassignedEventGain >= entry.worth then
+					unassignedEventGain -= entry.worth
+					matchedFlags[i] = true
+					table.insert(matched, entry)
+				end
+			end
+		end
+	end
+	if #matched == 0 then
+		return
+	end
+	local remaining = {}
+	for i, entry in ipairs(pendingPickups) do
+		if not matchedFlags[i] then
+			table.insert(remaining, entry)
+		end
+	end
+	pendingPickups = remaining
+	table.sort(matched, function(a, b)
+		return (a.vanishedAt or 0) < (b.vanishedAt or 0)
+	end)
+	for _, entry in ipairs(matched) do
+		markPickupCredited(entry)
+	end
+end
+
+local function applyEventCountDelta(delta)
+	if not delta or delta <= 0 then
+		return
+	end
+	updateOverall(delta)
+	unassignedEventGain += delta
+	unassignedGainAt = os.clock()
+	print(("[GiftFarm] EventCount +%d | overall %d/%d"):format(
+		delta, stats.overall, maxOverallEventCount))
+	matchPendingPickups()
+end
+
+local function recordVanishedGift(kind, pos)
+	local worth = (kind == "golden") and 10 or 1
+	if not startEventCountKnown then
+		-- EventCount attribute unavailable: keep the old "vanished = picked up"
+		-- behavior and still count its worth toward the overall target.
+		updateOverall(worth)
+		markPickupCredited({ kind = kind, worth = worth })
+		return
+	end
+	local entry = {
+		kind = kind,
+		worth = worth,
+		vanishedAt = os.clock(),
+		pos = pos,
+	}
+	table.insert(pendingPickups, entry)
+	matchPendingPickups()
+end
+
+local function expirePendingPickups(now)
+	local timeout = cfg.collectConfirmTimeout or 5.0
+	for i = #pendingPickups, 1, -1 do
+		local entry = pendingPickups[i]
+		if now - entry.vanishedAt >= timeout then
+			table.remove(pendingPickups, i)
+			stats.missed = (stats.missed or 0) + 1
+			print(("[GiftFarm] %s vanished without EventCount gain (not counted)"):format(
+				tostring(entry.kind)))
+		end
+	end
+	-- Expire unassigned gains even when no pickup is pending, so a stale
+	-- background EventCount increase cannot falsely credit a later gift.
+	if unassignedEventGain > 0 and now - unassignedGainAt >= timeout then
+		unassignedEventGain = 0
+	end
+end
 
 local xmasEvent = Workspace:FindFirstChild("XmasEvent")
 
@@ -483,6 +611,12 @@ local function getOrigin(hrp, humanoid)
 			return pivot.Position
 		end
 	end
+	local ok, cf = pcall(function()
+		return hrp.CFrame
+	end)
+	if ok and cf then
+		return cf.Position
+	end
 	return hrp.Position
 end
 
@@ -543,6 +677,8 @@ local function fireGiftTouches(gift, char, vehicle)
 		if not fireTouch then
 			return
 		end
+		-- firetouchinterest fires Touched on both parts, so one direction is
+		-- enough and avoids duplicate pickup calls on the same gift.
 		for _, target in ipairs(giftParts) do
 			pcall(fireTouch, hrp, target, toggle)
 		end
@@ -551,16 +687,32 @@ local function fireGiftTouches(gift, char, vehicle)
 		end
 	end
 
-	fireAll(0)
-	task.wait(cfg.touchHold or 0.15)
-	fireAll(1)
+	-- Several short touch pulses over consecutive physics frames make sure the
+	-- game sees the contact even if the first attempt lands before replication.
+	local passes = math.max(1, math.floor(tonumber(cfg.touchPasses) or 2))
+	for pass = 1, passes do
+		if not gift:IsDescendantOf(Workspace) then
+			break
+		end
+		fireAll(0)
+		task.wait(cfg.touchHold or 0.2)
+		fireAll(1)
+		if pass < passes and gift:IsDescendantOf(Workspace) then
+			task.wait(0.06)
+		end
+	end
 end
 
--- Slight position changes on retries help if the car/gift overlaps terrain.
+-- Slight position changes on retries help if the car/gift overlaps terrain or
+-- if the character is pushed off the gift by collision.
 local TELEPORT_OFFSETS = {
-	Vector3.new(0, 1.5, 0),
-	Vector3.new(0, 0, 0),
-	Vector3.new(0, 3, 0),
+	Vector3.new(0, 1.2, 0),
+	Vector3.new(0, 0.4, 0),
+	Vector3.new(1.6, 1.0, 0),
+	Vector3.new(-1.6, 1.0, 0),
+	Vector3.new(0, 1.0, 1.6),
+	Vector3.new(0, 1.0, -1.6),
+	Vector3.new(0, 2.4, 0),
 }
 
 local function teleportToGift(gift, attempt, onFootFallback)
@@ -575,8 +727,8 @@ local function teleportToGift(gift, attempt, onFootFallback)
 
 	local vehicle = getVehicle(humanoid)
 	if vehicle and onFootFallback then
-		-- Golden retry: get out and touch it on foot in case the car cannot
-		-- reach/overlap it (rooftops, narrow spots, or vehicle position limits).
+		-- Retry on foot for every gift type: the car may not be able to overlap
+		-- a gift in a narrow/raised spot, while the character can touch it.
 		pcall(function()
 			humanoid.Sit = false
 		end)
@@ -612,17 +764,28 @@ local function teleportToGift(gift, attempt, onFootFallback)
 		end
 		stopAll()
 	else
-		-- On foot: move the character onto the gift.
-		local footDestination = giftPart.Position + Vector3.new(0, 1.5, 0)
-		hrp.CFrame = CFrame.new(footDestination) * hrp.CFrame.Rotation
-		pcall(function()
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.AssemblyAngularVelocity = Vector3.zero
+		-- On foot: move the whole character onto the gift and stop its limbs.
+		local ok = pcall(function()
+			char:PivotTo(CFrame.new(destination) * char:GetPivot().Rotation)
 		end)
+		if not ok then
+			hrp.CFrame = CFrame.new(destination) * hrp.CFrame.Rotation
+		end
+		for _, item in ipairs(char:GetDescendants()) do
+			if item:IsA("BasePart") then
+				pcall(function()
+					item.AssemblyLinearVelocity = Vector3.zero
+					item.AssemblyAngularVelocity = Vector3.zero
+				end)
+			end
+		end
 	end
 
 	-- Let the new position settle before firing touches.
-	task.wait(cfg.teleportSettle or 0.12)
+	task.wait(cfg.teleportSettle or 0.2)
+	if not gift:IsDescendantOf(Workspace) then
+		return true
+	end
 	fireGiftTouches(gift, char, vehicle)
 	return true
 end
@@ -888,12 +1051,14 @@ local function rejoinServer(reason)
 end
 
 local currentGift, currentKind = nil, nil
+local targetLastPos = nil
 local attempts = 0
 local nextAttemptAt = 0
 local blacklist = {}
 
 local function clearTarget()
 	currentGift, currentKind = nil, nil
+	targetLastPos = nil
 	attempts = 0
 	nextAttemptAt = 0
 end
@@ -905,11 +1070,88 @@ local function maxAttempts(kind)
 	return cfg.redAttempts or 5
 end
 
+local function pollEventCount()
+	local eventCount = getEventCount()
+	if not eventCount then
+		return nil
+	end
+	if not startEventCountKnown then
+		startEventCount = eventCount
+		startEventCountKnown = true
+		lastEventCount = eventCount
+	elseif lastEventCount == nil then
+		lastEventCount = eventCount
+	elseif eventCount > lastEventCount then
+		local delta = eventCount - lastEventCount
+		lastEventCount = eventCount
+		applyEventCountDelta(delta)
+	elseif eventCount < lastEventCount then
+		-- Attribute reset/resync (e.g. server correction).
+		lastEventCount = eventCount
+	end
+	stats.eventCount = eventCount
+	return eventCount
+end
+
+local function drainPendingPickups()
+	if #pendingPickups == 0 then
+		return
+	end
+	local deadline = os.clock() + (cfg.collectConfirmTimeout or 5.0)
+	while #pendingPickups > 0 and os.clock() < deadline
+		and not stopped and env.GiftFarmToken == token do
+		task.wait(0.1)
+		pollEventCount()
+		expirePendingPickups(os.clock())
+	end
+	if stopped or env.GiftFarmToken ~= token then
+		return
+	end
+	-- Any pickup still unresolved when the farm stops is a miss.
+	while #pendingPickups > 0 do
+		local entry = table.remove(pendingPickups, 1)
+		stats.missed = (stats.missed or 0) + 1
+		print(("[GiftFarm] %s vanished without EventCount gain (not counted)"):format(
+			tostring(entry.kind)))
+	end
+	unassignedEventGain = 0
+end
+
+local function stopAtLimit()
+	print(("[GiftFarm] Overall EventCount limit reached (%d/%d) - stopping farm loop"):format(
+		stats.overall or 0, maxOverallEventCount))
+	stats.target = "Confirming final pickups..."
+	clearTarget()
+	drainPendingPickups()
+	stats.target = ("Overall EventCount limit reached (%d/%d)"):format(
+		stats.overall or 0, maxOverallEventCount)
+	limitReached = true
+end
+
+local function findReplacementGift(kind, pos, exclude, now)
+	local bestGift, bestDist = nil, 8
+	for gift in pairs(giftSet) do
+		if gift ~= exclude and kindOf(gift) == kind then
+			local blockedUntil = blacklist[gift]
+			if not (blockedUntil and blockedUntil > now) then
+				local part = getGiftPart(gift)
+				if part then
+					local dist = (part.Position - pos).Magnitude
+					if dist < bestDist then
+						bestGift, bestDist = gift, dist
+					end
+				end
+			end
+		end
+	end
+	return bestGift
+end
+
 task.spawn(function()
-	if maxOverallGifts > 0 and (stats.overall or 0) >= maxOverallGifts then
+	if maxOverallEventCount > 0 and (stats.overall or 0) >= maxOverallEventCount then
 		limitReached = true
-		stats.target = ("Overall gift limit reached (%d/%d)"):format(
-			stats.overall, maxOverallGifts)
+		stats.target = ("Overall EventCount limit reached (%d/%d)"):format(
+			stats.overall, maxOverallEventCount)
 		print("[GiftFarm] " .. stats.target)
 		return
 	end
@@ -927,19 +1169,13 @@ task.spawn(function()
 			end
 			continue
 		end
+		pollEventCount()
 		local now = os.clock()
-		local eventCount = getEventCount()
-		if eventCount then
-			if not startEventCountKnown then
-				startEventCount = eventCount
-				startEventCountKnown = true
-				lastEventCount = eventCount
-			end
-			stats.eventCount = eventCount
-			-- With no active target, absorb any delayed/background attribute changes.
-			if not currentGift then
-				lastEventCount = eventCount
-			end
+		expirePendingPickups(now)
+		if not currentGift and maxOverallEventCount > 0
+			and (stats.overall or 0) >= maxOverallEventCount then
+			stopAtLimit()
+			break
 		end
 
 		local char, hrp, humanoid = getCharacter()
@@ -951,57 +1187,37 @@ task.spawn(function()
 		end
 
 		if currentGift then
+			local part = getGiftPart(currentGift)
+			if part then
+				targetLastPos = part.Position
+			end
 			if currentGift.Parent == nil or not currentGift:IsDescendantOf(Workspace) then
+				local vanishedGift = currentGift
 				local kind = currentKind
-				local worth = (kind == "golden") and 10 or 1
-				local confirmed = false
-				local observed = eventCount
-				if startEventCountKnown and lastEventCount then
-					local targetCount = lastEventCount + worth
-					local deadline = os.clock() + (cfg.collectConfirmTimeout or 1.5)
-					while (not observed or observed < targetCount) and os.clock() < deadline do
-						task.wait(0.05)
-						observed = getEventCount()
-						if observed then
-							stats.eventCount = observed
+				local lastPos = targetLastPos
+				local attempted = attempts > 0
+				clearTarget()
+				-- Only gifts we actually reached/teleported to are pickup attempts.
+				-- A far-away model vanishing is just Roblox streaming it out.
+				if kind and attempted and lastPos then
+					local originOK, origin = pcall(getOrigin, hrp, humanoid)
+					if originOK and origin and (origin - lastPos).Magnitude <= 45 then
+						-- If Roblox streamed the gift out and recreated it at the same
+						-- spot, keep farming the fresh instance instead of counting a miss.
+						local replacement = findReplacementGift(kind, lastPos, vanishedGift, now)
+						if replacement then
+							currentGift, currentKind = replacement, kind
+							local part = getGiftPart(replacement)
+							targetLastPos = part and part.Position or lastPos
+							attempts = 0
+							nextAttemptAt = 0
+						else
+							recordVanishedGift(kind, lastPos)
+							-- Small pause so the game registers the pickup before the next teleport.
+							task.wait(cfg.collectPause or 0.25)
 						end
 					end
-					if observed and observed >= targetCount then
-						confirmed = true
-					end
-					if observed and observed > lastEventCount then
-						lastEventCount = observed
-					end
-				else
-					-- EventCount attribute unavailable: keep the old pickup behavior.
-					confirmed = true
 				end
-				if confirmed then
-					if kind == "golden" then
-						stats.golden += 1
-					else
-						stats.red += 1
-					end
-					stats.overall = (stats.overall or 0) + 1
-					writeOverallFile(stats.overall)
-					print(("[GiftFarm] %s collected (+%d EventCount) | overall %d/%d"):format(
-						tostring(kind), worth, stats.overall, maxOverallGifts))
-					if maxOverallGifts > 0 and stats.overall >= maxOverallGifts then
-						stats.target = ("Overall gift limit reached (%d/%d)"):format(
-							stats.overall, maxOverallGifts)
-						print("[GiftFarm] " .. stats.target .. " - stopping farm loop")
-						clearTarget()
-						limitReached = true
-						break
-					end
-				else
-					stats.missed = (stats.missed or 0) + 1
-					print(("[GiftFarm] %s vanished without EventCount gain (not counted)"):format(
-						tostring(kind)))
-				end
-				clearTarget()
-				-- Small pause so the game registers the pickup before the next teleport.
-				task.wait(cfg.collectPause or 0.25)
 			elseif not enabled(currentKind) then
 				clearTarget()
 			elseif attempts >= maxAttempts(currentKind) and now >= nextAttemptAt then
@@ -1011,12 +1227,19 @@ task.spawn(function()
 			end
 		end
 
+		if maxOverallEventCount > 0 and (stats.overall or 0) >= maxOverallEventCount then
+			stopAtLimit()
+			break
+		end
+
 		-- Golden gifts always take priority: if we were heading for a red gift
 		-- and a golden one is available (or just streamed in), switch right away.
 		if currentGift and currentKind ~= "golden" and cfg.golden then
 			local bestGift, kind, dist = pickGift(getOrigin(hrp, humanoid), blacklist, now)
 			if bestGift and kind == "golden" then
 				currentGift, currentKind = bestGift, kind
+				local part = getGiftPart(bestGift)
+				targetLastPos = part and part.Position or nil
 				attempts = 0
 				nextAttemptAt = 0
 				stats.target = ("GoldenPresent (%d studs)"):format(math.floor(dist + 0.5))
@@ -1038,8 +1261,8 @@ task.spawn(function()
 					if moved then
 						patrolsSinceGift += 1
 						stats.patrols = patrolsSinceGift
-						local limit = cfg.patrolRejoinAfter or 20
-						if patrolsSinceGift > limit then
+						local limit = cfg.patrolRejoinAfter or 8
+						if patrolsSinceGift >= limit then
 							local reason = ("Patrol count exceeded %d - rejoining private server..."):format(limit)
 							if rejoinServer(reason) then
 								stats.target = "Rejoining private server..."
@@ -1064,6 +1287,8 @@ task.spawn(function()
 			patrolsSinceGift = 0
 			stats.patrols = 0
 			currentGift, currentKind = bestGift, kind
+			local part = getGiftPart(bestGift)
+			targetLastPos = part and part.Position or nil
 			attempts = 0
 			nextAttemptAt = 0
 			stats.target = ("%s (%d studs)"):format(
@@ -1075,7 +1300,7 @@ task.spawn(function()
 		if currentGift:IsDescendantOf(Workspace) and enabled(currentKind)
 			and attempts < maxAttempts(currentKind) and now >= nextAttemptAt then
 			attempts += 1
-			local onFootFallback = currentKind == "golden" and attempts >= 3
+			local onFootFallback = attempts >= (cfg.onFootAfterAttempts or 3)
 			teleportToGift(currentGift, attempts, onFootFallback)
 			nextAttemptAt = os.clock() + (cfg.attemptWait or 1.0)
 		end
@@ -1415,13 +1640,13 @@ local function createMobileUi()
 		end
 		patrolSearchLabel.Text = "Patrol search: " .. patrolText
 		patrolLabel.Text = ("Patrols: %d/%d (auto-rejoin)"):format(
-			stats.patrols or 0, cfg.patrolRejoinAfter or 20)
+			stats.patrols or 0, cfg.patrolRejoinAfter or 8)
 		detectedLabel.Text = ("Detected: %d golden, %d red"):format(
 			stats.foundGolden or 0, stats.foundRed or 0)
 		collectedLabel.Text = ("Collected: %d red, %d golden"):format(
 			stats.red or 0, stats.golden or 0)
-		overallLabel.Text = ("Overall: %d/%d gifts"):format(
-			stats.overall or 0, maxOverallGifts)
+		overallLabel.Text = ("Overall EventCount: %d/%d"):format(
+			stats.overall or 0, maxOverallEventCount)
 
 		local eventCount = tonumber(stats.eventCount) or 0
 		local baseEventCount = startEventCount or eventCount
@@ -1593,10 +1818,10 @@ if useImGui then
 		end
 		ImGui.Text("Search patrol: " .. patrolText)
 		ImGui.Text(("Patrols since gift: %d/%d (rejoin private server)"):format(
-			stats.patrols or 0, cfg.patrolRejoinAfter or 20))
+			stats.patrols or 0, cfg.patrolRejoinAfter or 8))
 		ImGui.Text(("Detected: %d golden, %d red"):format(stats.foundGolden, stats.foundRed))
 		ImGui.Text(("Collected: %d red, %d golden"):format(stats.red, stats.golden))
-		ImGui.Text(("Overall: %d/%d gifts"):format(stats.overall or 0, maxOverallGifts))
+		ImGui.Text(("Overall EventCount: %d/%d"):format(stats.overall or 0, maxOverallEventCount))
 
 		local eventCount = tonumber(stats.eventCount) or 0
 		local baseEventCount = startEventCount or eventCount
