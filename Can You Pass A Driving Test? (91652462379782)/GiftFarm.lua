@@ -86,6 +86,12 @@ if cfg.patrolRejoinAfter == nil then cfg.patrolRejoinAfter = 20 end
 if cfg.rejoinCooldown == nil then cfg.rejoinCooldown = 15 end
 -- Wait a few seconds after joining/autoexec before starting to farm.
 if cfg.autoStartDelay == nil then cfg.autoStartDelay = 3.0 end
+-- Stop the farm after this many verified gifts overall (red + golden)
+-- across rejoins. Stored in GiftFarm_overall.txt when file APIs exist.
+if cfg.maxOverallGifts == nil then cfg.maxOverallGifts = 3123 end
+-- How long to wait for the game's EventCount attribute to increase after a
+-- gift disappears before treating it as a despawn/stream-out instead of a pickup.
+if cfg.collectConfirmTimeout == nil then cfg.collectConfirmTimeout = 1.5 end
 
 -- Bump this when changing defaults so configs saved by an older version of
 -- the script pick up the new patrol and gift-timing values.
@@ -104,6 +110,11 @@ if cfg.version ~= CONFIG_VERSION then
 	cfg.version = CONFIG_VERSION
 end
 
+local maxOverallGifts = tonumber(cfg.maxOverallGifts) or 3123
+if maxOverallGifts < 0 then
+	maxOverallGifts = 0
+end
+
 local startDelay = tonumber(cfg.autoStartDelay) or 0
 if startDelay > 0 then
 	print(("[GiftFarm] Waiting %.1fs before starting..."):format(startDelay))
@@ -115,13 +126,52 @@ if type(stats) ~= "table" then
 	stats = {}
 	env.GiftFarmStats = stats
 end
-stats.red = stats.red or 0
-stats.golden = stats.golden or 0
-stats.eventCount = stats.eventCount or 0
+-- Per-run counters, reset every script start so "Collected" and
+-- "EventCount (+N this run)" always share the same baseline.
+stats.red = 0
+stats.golden = 0
+stats.missed = 0
+stats.eventCount = 0
 stats.foundRed = 0
 stats.foundGolden = 0
 stats.patrols = 0
 stats.target = "Scanning..."
+
+-- Overall verified gift count, persisted across same-server rejoins.
+-- Some executors lack file APIs; fall back to the shared environment table.
+local OVERALL_FILE = "GiftFarm_overall.txt"
+local function readOverallFile()
+	local value = nil
+	pcall(function()
+		if type(readfile) ~= "function" then
+			return
+		end
+		if type(isfile) == "function" and not isfile(OVERALL_FILE) then
+			return
+		end
+		local raw = readfile(OVERALL_FILE)
+		value = tonumber(tostring(raw or ""):match("%d+"))
+	end)
+	if value and value >= 0 then
+		return math.floor(value)
+	end
+	return nil
+end
+
+local function writeOverallFile(value)
+	pcall(function()
+		if type(writefile) == "function" then
+			writefile(OVERALL_FILE, tostring(value))
+		end
+	end)
+end
+
+local envOverall = tonumber(stats.overall)
+local fileOverall = readOverallFile()
+stats.overall = math.max(
+	envOverall and math.max(0, math.floor(envOverall)) or 0,
+	fileOverall or 0
+)
 
 -- Invalidates any earlier copy of this script.
 local token = (env.GiftFarmToken or 0) + 1
@@ -136,6 +186,7 @@ end
 -- the VIP server the player recently joined). This is stored per run.
 local startEventCount = getEventCount()
 local startEventCountKnown = startEventCount ~= nil
+local lastEventCount = startEventCount
 stats.eventCount = startEventCount or 0
 
 local xmasEvent = Workspace:FindFirstChild("XmasEvent")
@@ -214,6 +265,7 @@ end
 local initialPlaceId = game.PlaceId
 local initialJobId = game.JobId
 local stopped = false
+local limitReached = false
 
 local addedConn
 addedConn = Workspace.DescendantAdded:Connect(function(item)
@@ -854,6 +906,13 @@ local function maxAttempts(kind)
 end
 
 task.spawn(function()
+	if maxOverallGifts > 0 and (stats.overall or 0) >= maxOverallGifts then
+		limitReached = true
+		stats.target = ("Overall gift limit reached (%d/%d)"):format(
+			stats.overall, maxOverallGifts)
+		print("[GiftFarm] " .. stats.target)
+		return
+	end
 	while env.GiftFarmToken == token and not stopped do
 		if not stillInGame() then
 			shutdown("left game")
@@ -874,8 +933,13 @@ task.spawn(function()
 			if not startEventCountKnown then
 				startEventCount = eventCount
 				startEventCountKnown = true
+				lastEventCount = eventCount
 			end
 			stats.eventCount = eventCount
+			-- With no active target, absorb any delayed/background attribute changes.
+			if not currentGift then
+				lastEventCount = eventCount
+			end
 		end
 
 		local char, hrp, humanoid = getCharacter()
@@ -888,14 +952,53 @@ task.spawn(function()
 
 		if currentGift then
 			if currentGift.Parent == nil or not currentGift:IsDescendantOf(Workspace) then
-				local worth = 1
-				if currentKind == "golden" then
-					stats.golden += 1
-					worth = 10
+				local kind = currentKind
+				local worth = (kind == "golden") and 10 or 1
+				local confirmed = false
+				local observed = eventCount
+				if startEventCountKnown and lastEventCount then
+					local targetCount = lastEventCount + worth
+					local deadline = os.clock() + (cfg.collectConfirmTimeout or 1.5)
+					while (not observed or observed < targetCount) and os.clock() < deadline do
+						task.wait(0.05)
+						observed = getEventCount()
+						if observed then
+							stats.eventCount = observed
+						end
+					end
+					if observed and observed >= targetCount then
+						confirmed = true
+					end
+					if observed and observed > lastEventCount then
+						lastEventCount = observed
+					end
 				else
-					stats.red += 1
+					-- EventCount attribute unavailable: keep the old pickup behavior.
+					confirmed = true
 				end
-				print(("[GiftFarm] %s collected (+%d EventCount)"):format(currentKind, worth))
+				if confirmed then
+					if kind == "golden" then
+						stats.golden += 1
+					else
+						stats.red += 1
+					end
+					stats.overall = (stats.overall or 0) + 1
+					writeOverallFile(stats.overall)
+					print(("[GiftFarm] %s collected (+%d EventCount) | overall %d/%d"):format(
+						tostring(kind), worth, stats.overall, maxOverallGifts))
+					if maxOverallGifts > 0 and stats.overall >= maxOverallGifts then
+						stats.target = ("Overall gift limit reached (%d/%d)"):format(
+							stats.overall, maxOverallGifts)
+						print("[GiftFarm] " .. stats.target .. " - stopping farm loop")
+						clearTarget()
+						limitReached = true
+						break
+					end
+				else
+					stats.missed = (stats.missed or 0) + 1
+					print(("[GiftFarm] %s vanished without EventCount gain (not counted)"):format(
+						tostring(kind)))
+				end
 				clearTarget()
 				-- Small pause so the game registers the pickup before the next teleport.
 				task.wait(cfg.collectPause or 0.25)
@@ -979,7 +1082,7 @@ task.spawn(function()
 
 		task.wait(cfg.scanInterval)
 	end
-	if not stopped then
+	if not stopped and not limitReached then
 		shutdown(env.GiftFarmToken == token and "ended" or "replaced")
 	end
 end)
@@ -1110,7 +1213,7 @@ local function createMobileUi()
 	end
 	env.GiftFarmMobileGui = gui
 
-	local BASE_W, BASE_H, HEADER_H = 300, 328, 34
+	local BASE_W, BASE_H, HEADER_H = 300, 344, 34
 	local PANEL_BG = Color3.fromRGB(19, 24, 33)
 	local HEADER_BG = Color3.fromRGB(31, 39, 53)
 	local TEXT_COLOR = Color3.fromRGB(198, 208, 224)
@@ -1240,8 +1343,9 @@ local function createMobileUi()
 	local patrolLabel = makeLabel("Patrols", 177, 16, "", TEXT_COLOR, false)
 	local detectedLabel = makeLabel("Detected", 193, 16, "", TEXT_COLOR, false)
 	local collectedLabel = makeLabel("Collected", 209, 16, "", TEXT_COLOR, false)
-	local eventLabel = makeLabel("EventCount", 225, 16, "", TEXT_COLOR, false)
-	local targetLabel = makeLabel("Target", 241, 38, "", TEXT_COLOR, true)
+	local overallLabel = makeLabel("Overall", 225, 16, "", TEXT_COLOR, false)
+	local eventLabel = makeLabel("EventCount", 241, 16, "", TEXT_COLOR, false)
+	local targetLabel = makeLabel("Target", 257, 38, "", TEXT_COLOR, true)
 
 	local function refreshScale()
 		local vw, vh = 800, 600
@@ -1316,6 +1420,8 @@ local function createMobileUi()
 			stats.foundGolden or 0, stats.foundRed or 0)
 		collectedLabel.Text = ("Collected: %d red, %d golden"):format(
 			stats.red or 0, stats.golden or 0)
+		overallLabel.Text = ("Overall: %d/%d gifts"):format(
+			stats.overall or 0, maxOverallGifts)
 
 		local eventCount = tonumber(stats.eventCount) or 0
 		local baseEventCount = startEventCount or eventCount
@@ -1490,6 +1596,7 @@ if useImGui then
 			stats.patrols or 0, cfg.patrolRejoinAfter or 20))
 		ImGui.Text(("Detected: %d golden, %d red"):format(stats.foundGolden, stats.foundRed))
 		ImGui.Text(("Collected: %d red, %d golden"):format(stats.red, stats.golden))
+		ImGui.Text(("Overall: %d/%d gifts"):format(stats.overall or 0, maxOverallGifts))
 
 		local eventCount = tonumber(stats.eventCount) or 0
 		local baseEventCount = startEventCount or eventCount
